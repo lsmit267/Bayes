@@ -1,0 +1,266 @@
+---
+title: 'HW #8'
+author: "Lacy Smith"
+date: "2026-03-18"
+output: html_document
+---
+
+### 1. INLA model comparison
+
+##### For this problem we will use the Arabidopsis dataset in the lme4 library. See the help file for the dataset in the lme4 library for an explanation of the variables.
+
+```{r}
+#install.packages("INLA",repos=c(getOption("repos"),INLA="https://inla.r-inla-download.org/R/stable"), dep=TRUE)
+library(devtools)
+#install_github('timcdlucas/INLAutils')
+```
+
+```{r}
+library(lme4)
+library(tidyverse)
+library(INLA)
+library(INLAutils)
+library(gridExtra)
+library(cmdstanr)
+```
+
+##### The response (y) variable is number of fruits produced (an integer),
+
+##### The fixed effects variables are the factors called nutrients (two different nutrient treatments) and amd (with or without simulated herbivory) and their interaction.
+
+##### Random effects are popu (population) and gen (genotype). Genotype is nested within population, and you can model it as +(0+1\|popu)+(0+1\|gen) in lme4 syntax, because both random effects have a mean of zero in the linear model. Make sure all the random and fixed effect variables are factors.
+
+```{r}
+Arabidopsis <- Arabidopsis %>%
+  mutate(nutrient=as.factor(nutrient),
+         gen = as.factor(gen))
+```
+
+
+#### a. Plot a histogram of the total.fruits variable. Which likelihood would seem to be best for this model based on the data distribution?
+
+```{r}
+ggplot(Arabidopsis, aes(x = total.fruits)) +
+  geom_histogram()
+```
+
+```{r}
+sum(Arabidopsis$total.fruits == 0)
+length(Arabidopsis$total.fruits)
+```
+
+The likelihood function that seems best for this model is a zero-inflated 
+negative binomial, as they deal best with long-tail data with overdispersion and
+the excess of zeros (126/625). 
+
+#### b. Use the following code to plot the data. Do you think the random effects are needed and that the fixed effects are likely to be significant ?
+
+```{r}
+ggplot(Arabidopsis,aes(x=gen,color=popu,y=total.fruits))+
+  stat_summary()+
+  facet_grid(rows=vars(nutrient),cols=vars(amd))
+```
+
+Random effects are clearly needed. There are consistent differences between the populations
+and generation levels that we must account for in terms of their variability. In terms
+of the fixed effects, nutrients appear to have a significantly larger difference 
+between the levels, implying there is a consistent difference that is likely statistically
+significant. The other fixed effect of amd still looks to be likely significant, though
+not with the same confidence as nutrients.
+
+#### c. Use INLA to run 4 different likelihood models, each with the same model formula described above, and show the summary statistics. Note that you will change nothing expect the family to do this part. The likelihood models are:
+
+##### Poisson, Negative binomial (use family=nbinomial,) Zero inflated Poisson 0, Normal (gaussian) 
+
+```{r}
+formula <- total.fruits ~ nutrient * amd +
+           f(popu, model = "iid") +
+           f(gen, model = "iid")
+```
+
+```{r}
+poisINLA<-inla(formula,
+               family="poisson",
+               data=Arabidopsis, 
+               control.predictor = list(compute = TRUE),
+               control.compute = list(waic = TRUE, dic = TRUE, cpo = TRUE))
+summary(poisINLA)
+
+nbINLA<-inla(formula, 
+             family="nbinomial",
+             data=Arabidopsis,
+             control.predictor = list(compute = TRUE),
+             control.compute = list(waic = TRUE, dic = TRUE, cpo = TRUE))
+summary(nbINLA)
+
+ziINLA<-inla(formula, 
+             family="zeroinflatedpoisson0",
+             data=Arabidopsis,
+             control.predictor = list(compute = TRUE),
+             control.compute = list(waic = TRUE, dic = TRUE, cpo = TRUE))
+summary(ziINLA)
+
+normINLA<-inla(formula,
+             data=Arabidopsis,
+             control.predictor = list(compute = TRUE),
+             control.compute = list(waic = TRUE, dic = TRUE, cpo = TRUE))
+summary(normINLA)
+```
+
+#### d. Make a table showing the WAIC, DIC and LOOIC for the 4 likelihood models. Which model is best and is that consistent with the values of the extra hyperparameters for NB, ZIP and Normal models. In other words, is the mean different from the variance and are there extra zeroes?
+
+```{r}
+compInlas<-data.frame(models=0:3,
+  waic=c(poisINLA$waic$waic,
+  nbINLA$waic$waic,
+  ziINLA$waic$waic,
+  normINLA$waic$waic),
+  dic=c(poisINLA$dic$dic,
+  nbINLA$dic$dic,
+  ziINLA$dic$dic,
+  normINLA$dic$dic),
+  looic=-2*c(sum(log(poisINLA$cpo$cpo)),
+  sum(log(nbINLA$cpo$cpo)),
+  sum(log(ziINLA$cpo$cpo)), 
+  sum(log(normINLA$cpo$cpo))))%>%
+  mutate(deltawaic=waic-min(waic),
+    deltadic=dic-min(dic),
+    deltalooic=looic-min(looic))
+
+round(compInlas,2)
+```
+
+Based on the superior performance of the NB model (model 1), the mean is not equal to the variance,
+as the NB best handles such overdispersion. The underwhelming performance of the ZI model (model 3) 
+suggests there is not an excess of zeros. In terms of the Normal model (model 4), the
+skewed distribution of discrete data is not in line with the normal distribution.
+
+#### e. Plot the PIT residuals against the predicted values of the data points for the WAIC best model. Does the model seem to fit adequately according to the PIT?
+
+```{r}
+nbfit<-Arabidopsis %>%
+  mutate(fit=nbINLA$summary.fitted.values$mean,
+    pit=nbINLA$cpo$pit)
+
+ggplot(nbfit,aes(x=fit,y=pit))+
+  geom_point()+
+  ggtitle("NB Model PIT Residuals")+
+  geom_abline(intercept=0.5,slope=0)
+```
+
+The model seems to fit adequately. While not ideal, the residuals are distributed
+without a significantly dominant non-linear trend. This NB model appears justified 
+as it is capturing the uncertainty across the range of predicted values.
+
+### 2. Negative binomial 2 in brms
+
+```{r}
+library(brms)
+```
+
+##### Next, we will use brms to run one of the models and compare the results. Note, use backend=“cmdstanr” in the brm function.
+
+#### a. Run the same negative binomial 2 model from above in brm, and print the summary. Do you get similar coefficients for the fixed effects?
+
+```{r}
+brm<-brm(total.fruits ~ nutrient * amd +(1|popu) + (1|gen), 
+                   data=Arabidopsis,
+                   family="negbinomial",
+                   backend="cmdstanr")
+
+summary(brm)
+```
+
+```{r}
+fixef(brm)
+```
+
+The coefficients are similar for the fixed effects. While they are not perfectly
+the same, they are very close in values.
+
+#### b. Plot the mean fitted values between the INLA and BRM version of the model against each other. Are they similar? Hint: You can get the predicted means from the brm object with the predict() function.
+
+##### The results seem quite similar. Differences may be due in part to somewhat different priors.
+
+```{r}
+brmpred <- predict(brm)
+brm_mean <- brmpred[, "Estimate"]
+
+comp <- data.frame(
+  INLA = nbINLA$summary.fitted.values$mean,
+  BRMS = brm_mean
+)
+
+ggplot(comp, aes(x = INLA, y = BRMS)) +
+  geom_point(alpha = 0.5) +
+  geom_abline(slope = 1, intercept = 0, color = "red") +
+  labs(x = "INLA fitted values",
+       y = "BRMS fitted values") +
+  theme_minimal()
+```
+
+While they are not perfect, they are pretty similar and lie alone the 1:1 line.
+
+#### c. What were the priors used in the model? How do they compare to what you would set up yourself in stan?
+
+```{r}
+prior_summary(brm)
+```
+The flat priors used for the regression coefficients are not what I would use in
+my own STAN model, wherein I would likely use normal(0,1). The student_t priors 
+are not utilized within STAN and would likely be normal(#,#) as well. For the sd
+and the shape as well, I would likely be using exp(1) as a prior.
+
+### 3. Bayes factor
+
+```{r}
+library(BayesFactor)
+```
+
+#### a. Using the same dataset, calculate a new Y variable that is log(total.fruits+1) to account for the zero observations. Now use the Bayesfactor library to find the best combination of fixed effect predictor variables. Start with nutrient, treatment and the interaction. Leave out the random effects. Assume Y is normally distributed. Plot the Bayes factors for all models. Which is better?
+
+```{r}
+Arabidopsis <- Arabidopsis %>%
+  mutate(logF = log(total.fruits + 1))
+```
+
+```{r}
+library(BayesFactor)
+
+bf1 <- anovaBF(logF~nutrient*amd,data=Arabidopsis)
+bf1
+
+bfs <- c(
+  full = bf1[4],
+  additive = bf1[3],
+  nutrient = bf1[1],
+  amd = bf1[2]
+)
+
+bfdf <- data.frame(
+  model = names(bfs),
+  BF = as.vector(bfs)
+)
+
+ggplot(bfdf, aes(x = model.numerator, y = BF, fill = model.numerator)) +
+  geom_col() +
+  scale_y_log10() +
+  labs(y = "Bayes Factor (log scale)", x = "Model", fill = "Models") +
+  theme_minimal()
+```
+Based on the BayesFactor, the additive model (nutrient + amd) is the best model.
+
+#### b. Calculate the odds for the best model vs. the 2nd best model. How much better is the best one?
+
+```{r}
+bfOrdered <- sort(bfdf$BF, decreasing = TRUE)
+odds <- bfOrdered[1] / bfOrdered[2]
+odds
+```
+
+With the odds value at ~ 3.97, there is adequate evidence that the best model is superior to the
+second best.
+ 
+### 4. GitHub
+
+#### Put your code for the above problems in a file with your name on it and put it in the folder labelled HW8 in the GitHub repository for the class. I will give feedback in GitHub if needed. <https://github.com/ebabcock/MBE-716Links> to an external site.
